@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
 
 export async function GET() {
+  // Diagnostic route: spends API quota and reveals provider reachability,
+  // so it exists ONLY in development (checklist items 9 & 20).
+  if (process.env.NODE_ENV !== 'development') {
+    return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+  }
+
   const apiKey = process.env.OPENROUTER_API_KEY;
 
   if (!apiKey) {

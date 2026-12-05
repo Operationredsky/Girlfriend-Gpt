@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { checkRateLimit, RATE_LIMITS } from '@/lib/security/rateLimit';
 
 interface BodySettings {
   bust?: string;
@@ -229,12 +230,35 @@ function buildBodyPrompt(settings: BodySettings): string {
 }
 
 export async function POST(req: Request) {
+  // Abuse cap: each request proxies a free third-party image generation.
+  const clientIp =
+    (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+    req.headers.get('x-real-ip') ||
+    'unknown';
+  const rateLimit = checkRateLimit(`image:${clientIp}`, {
+    windowMs: 15 * 60 * 1000,
+    maxRequests: 30,
+  });
+  if (!rateLimit.allowed) {
+    return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
+  }
+
   try {
     const body = await req.json();
     const { prompt, bodySettings, style, isNsfw } = body;
 
     if (!prompt && !bodySettings) {
       return NextResponse.json({ error: 'Prompt or body settings required' }, { status: 400 });
+    }
+
+    if (prompt !== undefined && typeof prompt !== 'string') {
+      return NextResponse.json({ error: 'Prompt must be a string' }, { status: 400 });
+    }
+    if (typeof prompt === 'string' && prompt.length > 1500) {
+      return NextResponse.json({ error: 'Prompt too long (max 1500)' }, { status: 400 });
+    }
+    if (style !== undefined && typeof style !== 'string') {
+      return NextResponse.json({ error: 'Invalid style' }, { status: 400 });
     }
 
     let fullPrompt = '';
@@ -263,6 +287,11 @@ export async function POST(req: Request) {
     }
 
     const negativePrompt = 'ugly, deformed, disfigured, blurry, low quality, watermark, text, bad anatomy, bad hands, extra limbs, missing limbs, distorted face, cropped';
+
+    // Final assembled-prompt cap (bodySettings strings can be arbitrary)
+    if (fullPrompt.length > 2500) {
+      return NextResponse.json({ error: 'Prompt too long' }, { status: 400 });
+    }
 
     const seed = Math.floor(Math.random() * 100000);
     const encodedPrompt = encodeURIComponent(fullPrompt);

@@ -1,9 +1,79 @@
 import { NextResponse } from 'next/server';
 import { generateResponse } from '@/lib/llm/provider';
+import { secureGenerateResponse } from '@/lib/rag/secure-provider';
+import { detectLanguage } from '@/lib/languages/indian';
 import { extractMemories, getMemories } from '@/lib/memory';
 import { characters } from '@/lib/characters/database';
 import { updateEmotionState } from '@/lib/emotions';
+import { verifyJWT } from '@/lib/security/auth';
 import type { CharacterConfig } from '@/lib/types';
+
+/**
+ * Resolve the identity a request may use:
+ *  1. A verified JWT (Authorization: Bearer ...) always wins — the
+ *     client-supplied body userId is ignored when a token is present.
+ *  2. Without a token, the body userId is accepted ONLY if it matches a
+ *     strict charset (no injection into memory keys / logs); anything
+ *     else falls back to the legacy 'default' namespace.
+ * Also derives a rate-limit key bound to the client IP so rotating a
+ * userId cannot evade rate limits.
+ */
+function readCookie(req: Request, name: string): string | null {
+  const header = req.headers.get('cookie');
+  if (!header) return null;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return null;
+}
+
+function resolveIdentity(req: Request, bodyUserId: unknown): {
+  effectiveUserId: string;
+  rateLimitKey: string;
+  authenticated: boolean;
+} {
+  let sessionUserId: string | null = null;
+  const authHeader = req.headers.get('authorization') || '';
+  if (authHeader.startsWith('Bearer ')) {
+    const payload = verifyJWT(authHeader.slice(7).trim());
+    if (payload && typeof payload.userId === 'string') {
+      sessionUserId = payload.userId;
+    }
+  }
+
+  // Fall back to the HttpOnly auth_token cookie issued by /api/auth.
+  // The cookie is SameSite=strict + HttpOnly, so cross-site requests never
+  // carry it (CSRF protection) and JS can't read it (XSS protection).
+  if (sessionUserId === null) {
+    const cookieToken = readCookie(req, 'auth_token');
+    if (cookieToken) {
+      const payload = verifyJWT(cookieToken);
+      if (payload && typeof payload.userId === 'string') {
+        sessionUserId = payload.userId;
+      }
+    }
+  }
+
+  const raw = typeof bodyUserId === 'string' ? bodyUserId.trim() : '';
+  const shapeValid = /^[A-Za-z0-9_:.-]{1,64}$/.test(raw);
+  const effectiveUserId = sessionUserId ?? (shapeValid && raw ? raw : 'default');
+
+  const forwarded = req.headers.get('x-forwarded-for');
+  const ip =
+    (forwarded && forwarded.split(',')[0].trim()) ||
+    req.headers.get('x-real-ip') ||
+    'local';
+
+  return {
+    effectiveUserId,
+    rateLimitKey: `${effectiveUserId}|${ip}`,
+    authenticated: sessionUserId !== null,
+  };
+}
 
 const cut = (v: unknown, max: number, fallback: string): string => {
   const s = typeof v === 'string' ? v.trim() : '';
@@ -96,12 +166,21 @@ export async function POST(req: Request) {
   console.log('=== Chat API called ===');
 
   try {
-    const body = await req.json();
+    let body: Record<string, any>;
+    try {
+      body = await req.json();
+    } catch {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return NextResponse.json({ error: 'Request body must be an object' }, { status: 400 });
     }
 
     const { messages, characterId, userId, nsfwMode, provider, modelId, emotionState } = body;
+
+    // Server-derived identity: JWT wins, body userId validated, rate limit
+    // bound to userId + client IP (see resolveIdentity above).
+    const { effectiveUserId, rateLimitKey } = resolveIdentity(req, userId);
 
     console.log('Request body:', {
       characterId,
@@ -154,28 +233,75 @@ export async function POST(req: Request) {
     console.log('Found character:', character.name);
 
     // Get memories
-    const memories = getMemories(userId || 'default', characterId, 15);
+    const memories = getMemories(effectiveUserId, characterId, 15);
     const memoryStrings = memories.map((m) => `${m.key}: ${m.value}`);
 
     console.log('Memories count:', memoryStrings.length);
     console.log('Calling LLM with provider:', provider, 'model:', modelId);
 
-    // Generate response using RAG system
-    const { content, emotion } = await generateResponse(
-      messages,
-      character,
-      memoryStrings,
-      nsfwMode,
-      provider || 'openrouter',
-      modelId
-    );
+    // Generate response using SECURE RAG pipeline:
+    //   jailbreak protection → prompt injection → input sanitization
+    //   → scope guard (blocks out-of-scope questions, 0% hallucination)
+    //   → dynamic prompt assembly from vector DB → LLM call
+    //   → output validation → anti-hallucination grounding check
+    const lastUserMsg = messages[messages.length - 1]?.content || '';
+    let content: string;
+    let emotion: string;
+    let securityInfo: unknown = null;
+
+    try {
+      const secureResult = await secureGenerateResponse(
+        messages.map((m) => ({
+          role: m.role as 'user' | 'assistant',
+          content: m.content,
+        })),
+        character,
+        {
+          userId: effectiveUserId,
+          rateLimitKey,
+          characterId,
+          nsfwMode: !!nsfwMode,
+          provider: provider || 'openrouter',
+          modelId,
+          detectedLanguage: detectLanguage(lastUserMsg),
+          enableAntiHallucination: true,
+          enableSecurity: true,
+          enableJailbreakProtection: true,
+          enableScopeGuard: true,
+        }
+      );
+
+      content = secureResult.content;
+      emotion = secureResult.emotion;
+      securityInfo = {
+        ...secureResult.security,
+        ...secureResult.metadata,
+      };
+
+      if (secureResult.security.warnings.length > 0) {
+        console.warn('[Security] Warnings:', secureResult.security.warnings);
+      }
+    } catch (secureError) {
+      // Safety net: if the secure pipeline itself errors, fall back to the
+      // legacy path so chat NEVER goes down. The error is logged loudly.
+      console.error('=== Secure pipeline failed, falling back to legacy ===', secureError);
+      const legacy = await generateResponse(
+        messages,
+        character,
+        memoryStrings,
+        nsfwMode,
+        provider || 'openrouter',
+        modelId
+      );
+      content = legacy.content;
+      emotion = legacy.emotion;
+    }
 
     console.log('Response generated, length:', content.length);
     console.log('Emotion:', emotion);
 
     // Extract new memories from conversation
-    const lastUserMsg = messages[messages.length - 1]?.content || '';
-    extractMemories(userId || 'default', characterId, lastUserMsg, content);
+    extractMemories(effectiveUserId, characterId, lastUserMsg, content);
 
     // Update emotion state
     const newEmotionState = updateEmotionState(
@@ -199,6 +325,10 @@ export async function POST(req: Request) {
       content,
       emotion,
       emotionState: newEmotionState,
+      // Security/anti-hallucination status (visible in development only)
+      ...(process.env.NODE_ENV === 'development' && securityInfo
+        ? { _security: securityInfo }
+        : {}),
     });
   } catch (error) {
     console.error('=== Chat API Error ===', error);

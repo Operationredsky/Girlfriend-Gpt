@@ -797,7 +797,11 @@ export async function generateResponse(
   memories: string[] = [],
   nsfwMode: boolean = false,
   provider: string = 'openrouter',
-  modelId?: string
+  modelId?: string,
+  /** If provided, this is used as the system prompt directly (no
+   *  monolith build, no duplicate system message). Language
+   *  instructions are still appended. */
+  prebuiltSystemPrompt?: string
 ): Promise<{ content: string; emotion: string }> {
   console.log('=== generateResponse called ===');
   console.log('Provider:', provider, 'Model:', modelId);
@@ -806,18 +810,21 @@ export async function generateResponse(
 
   const lastUserMsg = messages[messages.length - 1]?.content || '';
 
-  // Build RAG context
-  const ragContext = buildRAGContext(character, messages, memories, nsfwMode);
-
-  // Build system prompt using RAG
-  const systemPrompt = buildRAGSystemPrompt(ragContext, character);
-
   // Detect language for response
   const detectedLang = detectLanguage(lastUserMsg);
   const langInstruction = buildLanguageInstruction(detectedLang);
   const langOverride = buildLanguageOverrideInstruction(detectedLang, lastUserMsg);
 
-  const fullSystemPrompt = systemPrompt + '\n\n' + langInstruction + '\n\n' + langOverride;
+  let fullSystemPrompt: string;
+  if (prebuiltSystemPrompt) {
+    // Secure pipeline path: use the single pre-assembled prompt
+    fullSystemPrompt = prebuiltSystemPrompt + '\n\n' + langInstruction + '\n\n' + langOverride;
+  } else {
+    // Legacy path: build the monolith prompt (kept for fallback)
+    const ragContext = buildRAGContext(character, messages, memories, nsfwMode);
+    const systemPrompt = buildRAGSystemPrompt(ragContext, character);
+    fullSystemPrompt = systemPrompt + '\n\n' + langInstruction + '\n\n' + langOverride;
+  }
 
   const fullMessages: ChatMessage[] = [
     { role: 'system', content: fullSystemPrompt },

@@ -47,7 +47,12 @@ export function verifyJWT(token: string): JWTPayload | null {
       .update(`${base64Header}.${base64Body}`)
       .digest('base64url');
 
-    if (signature !== expectedSignature) return null;
+    if (
+      signature.length !== expectedSignature.length ||
+      !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))
+    ) {
+      return null;
+    }
 
     // Decode payload
     const payload: JWTPayload = JSON.parse(
@@ -73,6 +78,8 @@ export function hashPassword(password: string): string {
 
 export function verifyPassword(password: string, stored: string): boolean {
   const [salt, hash] = stored.split(':');
+  if (!salt || !hash) return false;
   const verifyHash = crypto.pbkdf2Sync(password, salt, 100000, 64, 'sha512').toString('hex');
-  return hash === verifyHash;
+  if (verifyHash.length !== hash.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(verifyHash), Buffer.from(hash));
 }

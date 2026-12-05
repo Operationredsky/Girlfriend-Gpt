@@ -32,6 +32,12 @@ yarn-error.log*
 .env.production
 .env.staging
 
+# ML embedding model cache (large binaries, never commit)
+.model-cache/
+
+# runtime logs (security audit trail lives here)
+logs/
+
 # vercel
 .vercel
 

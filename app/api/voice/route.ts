@@ -3,16 +3,42 @@ import { spawn } from 'child_process';
 import { writeFile, unlink } from 'fs/promises';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { checkRateLimit, RATE_LIMITS } from '@/lib/security/rateLimit';
 
 export async function POST(req: Request) {
-  try {
-    const { text, voice, rate, pitch } = await req.json();
+  // This route spawns OS processes (edge-tts) — strict per-IP rate limit.
+  const clientIp =
+    (req.headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+    req.headers.get('x-real-ip') ||
+    'unknown';
+  const rateLimit = checkRateLimit(`voice:${clientIp}`, RATE_LIMITS.strict);
+  if (!rateLimit.allowed) {
+    return NextResponse.json({ error: 'Too many requests' }, { status: 429 });
+  }
 
-    if (!text || text.trim().length === 0) {
+  try {
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+    }
+    const { text, voice, rate, pitch } = body as Record<string, unknown>;
+
+    if (typeof text !== 'string' || text.trim().length === 0) {
       return NextResponse.json(
         { error: 'Text is required' },
         { status: 400 }
       );
+    }
+
+    // Input caps: no unbounded TTS jobs, no arbitrary flag strings
+    if (text.length > 4000) {
+      return NextResponse.json({ error: 'Text too long (max 4000)' }, { status: 400 });
+    }
+    if (rate !== undefined && (typeof rate !== 'string' || !/^[+-]\d+(\.\d+)?%$/.test(rate))) {
+      return NextResponse.json({ error: 'Invalid rate format (e.g. +0%)' }, { status: 400 });
+    }
+    if (pitch !== undefined && (typeof pitch !== 'string' || !/^[+-]\d+(\.\d+)?Hz$/.test(pitch))) {
+      return NextResponse.json({ error: 'Invalid pitch format (e.g. +0Hz)' }, { status: 400 });
     }
 
     // Validate voice
@@ -25,7 +51,8 @@ export async function POST(req: Request) {
       // Add more as needed
     ];
 
-    const selectedVoice = validVoices.includes(voice) ? voice : 'en-US-JennyNeural';
+    const selectedVoice =
+      typeof voice === 'string' && validVoices.includes(voice) ? voice : 'en-US-JennyNeural';
 
     // Create temp file for audio output
     const tempFile = join(tmpdir(), `tts-${Date.now()}.mp3`);
@@ -37,8 +64,8 @@ export async function POST(req: Request) {
       '--write-media', tempFile,
     ];
 
-    if (rate) args.push('--rate', rate);
-    if (pitch) args.push('--pitch', pitch);
+    if (typeof rate === 'string') args.push('--rate', rate);
+    if (typeof pitch === 'string') args.push('--pitch', pitch);
 
     // Run edge-tts via npx
     const result = await runEdgeTTS(args);
